@@ -1,0 +1,198 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>BOOX Web Remote</title>
+    <link rel="stylesheet" href="/style.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true"></span>
+        <div>
+          <h1>BOOX Web Remote</h1>
+          <p class="subtitle">E-ink screen mirror &amp; control over ADB</p>
+        </div>
+      </div>
+
+      <div class="topbar-status">
+        <label class="device-picker">
+          <span>Device</span>
+          <select id="deviceSelect" aria-label="Select BOOX device">
+            <option value="">Scanning…</option>
+          </select>
+        </label>
+        <span id="statusBadge" class="badge badge-idle">Checking…</span>
+      </div>
+    </header>
+
+    <main class="workspace">
+      <section class="stage-panel">
+        <div class="bezel" id="screenBezel">
+          <div class="screen-wrap" id="screenWrap">
+            <img id="screenImg" alt="BOOX live screen" draggable="false" />
+            <svg id="gestureOverlay" class="gesture-overlay" aria-hidden="true"></svg>
+
+            <div id="emptyState" class="empty-state">
+              <div class="empty-card">
+                <h2 id="emptyTitle">Waiting for BOOX device…</h2>
+                <p id="emptyDesc">
+                  Connect your BOOX via USB-C and enable USB Debugging to start mirroring.
+                </p>
+
+                <div id="adbMissingBox" class="callout hidden">
+                  <strong>Step 1 — Install Android Platform Tools (adb)</strong>
+                  <p>Run this in your Mac Terminal, then refresh this page:</p>
+                  <pre><code>brew install android-platform-tools</code></pre>
+                </div>
+
+                <ol class="steps-list">
+                  <li>On your BOOX, open <strong>Settings → System Settings</strong> (or <strong>About Device</strong>) and enable <strong>USB Debug Mode</strong>.</li>
+                  <li>Connect BOOX to your Mac with a USB-C data cable.</li>
+                  <li>Tap <strong>Allow</strong> on the <em>"Allow USB debugging?"</em> popup on your BOOX.</li>
+                </ol>
+
+                <button id="retryScanBtn" class="btn btn-primary" type="button">
+                  Scan for Devices
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="stage-meta">
+          <span id="resolutionInfo">Resolution: —</span>
+          <span id="latencyInfo">Frame: —</span>
+          <span id="hintInfo">Click to tap · Drag to swipe · Scroll wheel to scroll</span>
+        </div>
+      </section>
+
+      <aside class="controls-panel">
+        <section class="card">
+          <div class="card-header">
+            <h2>Reading &amp; Pages</h2>
+          </div>
+          <div class="btn-grid two-col">
+            <button class="btn btn-primary" data-page="prev" type="button">← Prev Page</button>
+            <button class="btn btn-primary" data-page="next" type="button">Next Page →</button>
+          </div>
+          <div class="btn-grid three-col">
+            <button class="btn" data-key="KEYCODE_BACK" type="button">Back</button>
+            <button class="btn" data-key="KEYCODE_HOME" type="button">Home</button>
+            <button class="btn" data-key="KEYCODE_APP_SWITCH" type="button">Recents</button>
+          </div>
+          <div class="btn-grid three-col">
+            <button class="btn" data-key="KEYCODE_VOLUME_UP" type="button">Vol +</button>
+            <button class="btn" data-key="KEYCODE_VOLUME_DOWN" type="button">Vol −</button>
+            <button class="btn" data-key="KEYCODE_POWER" type="button">Power</button>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="card-header">
+            <h2>Display Refresh</h2>
+          </div>
+          <div class="field-row">
+            <label for="refreshMode">Mode</label>
+            <select id="refreshMode">
+              <option value="adaptive" selected>Adaptive (E-ink friendly)</option>
+              <option value="fast">Fast (~4–6 FPS)</option>
+              <option value="manual">Manual only</option>
+            </select>
+          </div>
+          <div class="btn-grid two-col">
+            <button id="refreshNowBtn" class="btn" type="button">Refresh Now (R)</button>
+            <button id="screenshotBtn" class="btn" type="button">Save PNG</button>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="card-header">
+            <h2>Type to BOOX</h2>
+          </div>
+          <form id="textForm" class="inline-form">
+            <input
+              id="textInput"
+              type="text"
+              placeholder="Send ASCII text…"
+              autocomplete="off"
+            />
+            <button class="btn btn-primary" type="submit">Send</button>
+          </form>
+          <div class="btn-grid two-col">
+            <button class="btn" data-key="KEYCODE_ENTER" type="button">Enter ↵</button>
+            <button class="btn" data-key="KEYCODE_DEL" type="button">Backspace ⌫</button>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="card-header">
+            <h2>Wireless (Wi-Fi) ADB</h2>
+          </div>
+
+          <div class="subsection">
+            <div class="subsection-title">1. Cable-Free Pair (Android 11+)</div>
+            <p class="muted">
+              On BOOX: <strong>Developer Options → Wireless Debugging → Pair with pairing code</strong>.
+            </p>
+            <form id="wifiPairForm" class="stack-form">
+              <div class="inline-form">
+                <input
+                  id="wifiPairAddress"
+                  type="text"
+                  placeholder="Pairing IP:port"
+                  autocomplete="off"
+                />
+                <input
+                  id="wifiPairCode"
+                  type="text"
+                  inputmode="numeric"
+                  placeholder="6-digit code"
+                  class="code-input"
+                  autocomplete="off"
+                />
+              </div>
+              <button class="btn full-width" type="submit">Pair Wirelessly</button>
+            </form>
+          </div>
+
+          <div class="divider"></div>
+
+          <div class="subsection">
+            <div class="subsection-title">2. Connect Over Wi-Fi</div>
+            <form id="wifiForm" class="inline-form">
+              <input
+                id="wifiAddress"
+                type="text"
+                placeholder="192.168.1.50:5555"
+                autocomplete="off"
+              />
+              <button class="btn btn-primary" type="submit">Connect</button>
+            </form>
+            <button id="enableWifiBtn" class="btn full-width" type="button">
+              Enable Wi-Fi Mode on USB Device (port 5555)
+            </button>
+          </div>
+
+          <p id="wifiStatus" class="muted status-msg"></p>
+        </section>
+
+        <section class="card shortcuts-card">
+          <div class="card-header">
+            <h2>Keyboard Shortcuts</h2>
+          </div>
+          <ul class="shortcuts">
+            <li><kbd>←</kbd> / <kbd>PgUp</kbd> <span>Previous page</span></li>
+            <li><kbd>→</kbd> / <kbd>PgDn</kbd> / <kbd>Space</kbd> <span>Next page</span></li>
+            <li><kbd>Esc</kbd> <span>Back</span></li>
+            <li><kbd>R</kbd> <span>Force screen refresh</span></li>
+          </ul>
+        </section>
+      </aside>
+    </main>
+
+    <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>
