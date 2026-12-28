@@ -187,9 +187,31 @@ export async function inputText(serial, text) {
   await runAdb(withSerial(serial, ['shell', 'input', 'text', escaped]), { timeout: 8000 });
 }
 
+function normalizeHostPort(raw) {
+  return String(raw || '')
+    .trim()
+    .replace(/：/g, ':')
+    .replace(/。/g, '.')
+    .replace(/\s+/g, '');
+}
+
 export async function getDeviceIp(serial) {
+  // Prefer wlan0 directly so an active VPN (tun0) does not return a virtual IP
+  try {
+    const wlanOut = await runAdb(
+      withSerial(serial, ['shell', 'ip', '-f', 'inet', 'addr', 'show', 'wlan0']),
+      { timeout: 4000 }
+    );
+    const wlanMatch = wlanOut.match(/inet\s+(\d+\.\d+\.\d+\.\d+)\//);
+    if (wlanMatch) return wlanMatch[1];
+  } catch {
+    // Fall back to ip route below
+  }
+
   try {
     const out = await runAdb(withSerial(serial, ['shell', 'ip', 'route']), { timeout: 4000 });
+    const wlanRoute = out.match(/dev\s+wlan\d+.*?src\s+(\d+\.\d+\.\d+\.\d+)/);
+    if (wlanRoute) return wlanRoute[1];
     const match = out.match(/src\s+(\d+\.\d+\.\d+\.\d+)/);
     return match ? match[1] : null;
   } catch {
@@ -205,26 +227,32 @@ export async function enableTcpIp(serial, port = 5555) {
 }
 
 export async function pairWifi(address, pairingCode) {
-  const trimmedAddr = String(address || '').trim();
-  const trimmedCode = String(pairingCode || '').trim();
+  const trimmedAddr = normalizeHostPort(address);
+  const trimmedCode = String(pairingCode || '').trim().replace(/\s+/g, '');
   if (!/^[a-zA-Z0-9.-]+:\d{1,5}$/.test(trimmedAddr)) {
     throw new Error('Invalid pairing address. Expected format like 192.168.1.50:37123');
   }
   if (!/^\d{4,10}$/.test(trimmedCode)) {
     throw new Error('Invalid pairing code. Enter the 6-digit code shown on your BOOX.');
   }
-  const out = await runAdb(['pair', trimmedAddr, trimmedCode], { timeout: 12000 });
-  return { target: trimmedAddr, output: out.trim() };
+  const out = (await runAdb(['pair', trimmedAddr, trimmedCode], { timeout: 15000 })).trim();
+  if (/failed|error|unable|refused|timed out/i.test(out)) {
+    throw new Error(out);
+  }
+  return { target: trimmedAddr, output: out };
 }
 
 export async function connectWifi(address) {
-  const trimmed = String(address || '').trim();
+  const trimmed = normalizeHostPort(address);
   if (!/^[a-zA-Z0-9.-]+(:\d{1,5})?$/.test(trimmed)) {
     throw new Error('Invalid address. Expected format like 192.168.1.50:5555');
   }
   const target = trimmed.includes(':') ? trimmed : `${trimmed}:5555`;
-  const out = await runAdb(['connect', target], { timeout: 8000 });
-  return { target, output: out.trim() };
+  const out = (await runAdb(['connect', target], { timeout: 10000 })).trim();
+  if (/failed|cannot|unable|refused|timed out/i.test(out)) {
+    throw new Error(out);
+  }
+  return { target, output: out };
 }
 
 export async function disconnectWifi(address) {
