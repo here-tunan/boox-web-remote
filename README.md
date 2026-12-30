@@ -1,5 +1,7 @@
 # BOOX Web Remote
 
+**English** | [简体中文](./README.zh-CN.md)
+
 View and control your **BOOX** e-ink tablet directly in a web browser on macOS — over **USB** or **Wi-Fi** — using `adb` (Android Debug Bridge).
 
 Zero apps to install on your BOOX. Zero external `npm` dependencies.
