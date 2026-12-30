@@ -8,7 +8,9 @@ Zero apps to install on your BOOX. Zero external `npm` dependencies.
 
 ## Why BOOX Web Remote?
 
-BOOX e-ink tablets run Android. Instead of installing heavy screen-sharing apps or dealing with blurry video compression, **BOOX Web Remote** runs a lightweight local Node.js server on your Mac that streams crisp, lossless PNG frames straight from Android's framebuffer and forwards your mouse clicks, drags, scroll wheel, and keyboard shortcuts back to the tablet.
+BOOX e-ink tablets run Android. **BOOX Web Remote** runs a lightweight, zero-dependency local Node.js server on your Mac so you can view and control your tablet directly in a browser:
+- **Live Video mode (default when `scrcpy` is installed)** streams hardware-encoded H.264 from `scrcpy-server` over WebSocket to browser **WebCodecs (`<canvas>`)** with **< 20ms live touch/drag control** and near-zero bandwidth when a page is static.
+- **Crisp PNG mode (automatic fallback)** captures lossless PNG frames via `adb screencap` with zero-flicker offscreen pre-decoding and adaptive e-ink polling.
 
 ### Key Features
 - **Live H.264 Video Streaming (`scrcpy-server` + WebCodecs)** — Hardware-encoded 30 FPS H.264 over WebSocket with GPU decoding on `<canvas>` and **< 20ms live touch/drag control** (no flicker, near-zero bandwidth when reading a static page).
@@ -29,10 +31,10 @@ BOOX e-ink tablets run Android. Instead of installing heavy screen-sharing apps 
 ## Architecture
 
 ```text
-Mac Browser (public/app.js)
-   ↕  HTTP / JSON & PNG (http://127.0.0.1:3456)
-Local Node.js Server (src/server.js + src/adb.js)
-   ↕  USB-C or Wi-Fi (Android Debug Bridge)
+Mac Browser (public/app.js — WebCodecs H.264 <canvas> + zero-flicker PNG fallback)
+   ↕  WebSocket (/ws/stream) & HTTP REST (/api/*) on http://127.0.0.1:3456
+Local Node.js Server (src/server.js + src/scrcpy.js + src/ws.js + src/adb.js)
+   ↕  USB-C or Wi-Fi (ADB + scrcpy-server)
 BOOX Tablet (Android OS)
 ```
 
@@ -122,11 +124,13 @@ boox-web-remote/
 ├── package.json        # Zero-dependency Node.js project manifest
 ├── src/
 │   ├── adb.js          # ADB CLI wrapper (screencap, PNG header parsing, input, Wi-Fi pair/connect)
-│   └── server.js       # Local HTTP server & REST API (/api/status, /api/frame, /api/tap, ...)
+│   ├── scrcpy.js       # scrcpy-server (2.x/3.x & 5.x) H.264 stream & live touch socket bridge
+│   ├── ws.js           # Zero-dependency RFC 6455 WebSocket server
+│   └── server.js       # Local HTTP + WebSocket server (/ws/stream, /api/*)
 └── public/
     ├── index.html      # Browser UI layout
     ├── style.css       # Calm E-ink inspired styling
-    └── app.js          # Adaptive frame polling, coordinate mapping, gestures, keyboard & Wi-Fi controls
+    └── app.js          # WebCodecs H.264 decoder, zero-flicker PNG mode, gestures, keyboard & Wi-Fi UI
 ```
 
 ---
@@ -135,7 +139,8 @@ boox-web-remote/
 
 - **`adb not found`**: Run `brew install android-platform-tools` and refresh the browser. The server automatically checks `PATH`, `/opt/homebrew/bin/adb`, `/usr/local/bin/adb`, and `~/Library/Android/sdk/platform-tools/adb`.
 - **Device shows `unauthorized`**: Unlock your BOOX and tap **Allow** on the *"Allow USB debugging?"* popup.
-- **Wireless connection fails**: Confirm your Mac and BOOX are on the same Wi-Fi network and that you used the **main Wireless Debugging port** (not the one-time pairing port) in the **Connect** box.
+- **Wireless connection fails**: Confirm your Mac and BOOX are on the same Wi-Fi network, temporarily disable any VPN on your BOOX if LAN traffic is blocked, and make sure you use the **main Wireless Debugging port** (not the one-time pairing port) in the **Connect** box.
+- **Live Video not available**: Install `scrcpy` via `brew install scrcpy` and restart `npm start` (supports both `scrcpy 5.x` and `2.x/3.x`). You can also switch between **Live Video (scrcpy)** and **Crisp PNG (screencap)** anytime in the **Display Stream** card.
 - **Typing Chinese / Unicode**: `adb shell input text` supports ASCII natively. For full CJK/Unicode input from Mac, install a helper IME like `ADBKeyboard` on the BOOX.
 
 ---
