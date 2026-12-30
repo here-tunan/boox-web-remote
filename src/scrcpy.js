@@ -161,7 +161,8 @@ export class ScrcpySession extends EventEmitter {
     this.maxFps = options.maxFps || 30;
     this.bitRate = options.bitRate || 4_000_000;
 
-    this.scid = randomBytes(4).toString('hex');
+    // Java Integer.parseInt(scid, 16) requires a non-negative 31-bit signed int (0x00000000..0x7fffffff)
+    this.scid = (randomBytes(4).readUInt32BE(0) & 0x7fffffff).toString(16).padStart(8, '0');
     this.localPort = null;
     this.proc = null;
     this.videoSocket = null;
@@ -414,6 +415,12 @@ export async function attachScrcpyClient(serial, ws) {
 
   if (!entry) {
     const session = new ScrcpySession(serial);
+    session.on('error', (err) => {
+      console.error(`[scrcpy ${serial || 'default'}]`, err.message);
+      for (const client of session.clients) {
+        client.sendJson({ type: 'error', message: err.message });
+      }
+    });
     const readyPromise = session.start().catch((err) => {
       activeSessions.delete(key);
       throw err;
