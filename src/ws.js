@@ -38,7 +38,9 @@ export class WebSocketConnection extends EventEmitter {
     socket.on('data', (chunk) => this._onData(chunk));
     socket.on('close', () => this._handleClose());
     socket.on('error', (err) => {
-      this.emit('error', err);
+      if (this.listenerCount('error') > 0) {
+        this.emit('error', err);
+      }
       this._handleClose();
     });
   }
@@ -49,8 +51,13 @@ export class WebSocketConnection extends EventEmitter {
 
   sendText(text) {
     if (this.closed || this.socket.destroyed) return false;
-    this.socket.write(buildFrame(0x1, Buffer.from(text, 'utf8')));
-    return true;
+    try {
+      this.socket.write(buildFrame(0x1, Buffer.from(text, 'utf8')));
+      return true;
+    } catch {
+      this._handleClose();
+      return false;
+    }
   }
 
   sendJson(obj) {
@@ -59,8 +66,13 @@ export class WebSocketConnection extends EventEmitter {
 
   sendBinary(buf) {
     if (this.closed || this.socket.destroyed) return false;
-    this.socket.write(buildFrame(0x2, buf));
-    return true;
+    try {
+      this.socket.write(buildFrame(0x2, buf));
+      return true;
+    } catch {
+      this._handleClose();
+      return false;
+    }
   }
 
   close(code = 1000) {

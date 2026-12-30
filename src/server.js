@@ -254,6 +254,7 @@ server.on('upgrade', async (req, socket, head) => {
 
   const ws = acceptWebSocket(req, socket, head);
   if (!ws) return;
+  ws.on('error', () => {});
 
   try {
     const serial = await resolveTargetSerial(url.searchParams.get('serial'));
