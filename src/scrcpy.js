@@ -172,7 +172,8 @@ export class ScrcpySession extends EventEmitter {
     this.lastKeyFrame = null;
     this.clients = new Set();
     this._videoBuf = Buffer.alloc(0);
-    this._phase = 'meta'; // 'meta' -> 'frames'
+    this._phase = 'codec'; // 'codec' -> 'meta' -> 'frames'
+    this._v5Protocol = false;
     this._metaResolve = null;
     this._metaReject = null;
     this._serverLogs = [];
@@ -344,14 +345,10 @@ export class ScrcpySession extends EventEmitter {
   _onVideoData(chunk) {
     this._videoBuf = this._videoBuf.length ? Buffer.concat([this._videoBuf, chunk]) : chunk;
 
-    if (this._phase === 'meta') {
-      if (this._videoBuf.length < 12) return;
-      const codecMeta = this._videoBuf.subarray(0, 12);
-      this._videoBuf = this._videoBuf.subarray(12);
-
-      const codecId = codecMeta.subarray(0, 4).toString('ascii');
-      this.width = codecMeta.readUInt32BE(4);
-      this.height = codecMeta.readUInt32BE(8);
+    if (this._phase === 'codec') {
+      if (this._videoBuf.length < 4) return;
+      const codecId = this._videoBuf.subarray(0, 4).toString('ascii');
+      this._videoBuf = this._videoBuf.subarray(4);
 
       if (codecId !== 'h264') {
         const err = new Error(`Unexpected video codec from scrcpy: ${codecId}`);
@@ -359,13 +356,50 @@ export class ScrcpySession extends EventEmitter {
         this.stop();
         return;
       }
+      this._phase = 'meta';
+    }
+
+    if (this._phase === 'meta') {
+      // scrcpy 5.x sends a 12-byte size packet [0x80000000][width][height]
+      // scrcpy 2.x/3.x sends 8 bytes [width][height] right after codec_id
+      if (this._videoBuf.length < 8) return;
+      const firstWord = this._videoBuf.readUInt32BE(0);
+      if ((firstWord & 0x80000000) !== 0) {
+        if (this._videoBuf.length < 12) return;
+        this._v5Protocol = true;
+        this.width = this._videoBuf.readUInt32BE(4);
+        this.height = this._videoBuf.readUInt32BE(8);
+        this._videoBuf = this._videoBuf.subarray(12);
+      } else {
+        this._v5Protocol = false;
+        this.width = firstWord;
+        this.height = this._videoBuf.readUInt32BE(4);
+        this._videoBuf = this._videoBuf.subarray(8);
+      }
 
       this._phase = 'frames';
       if (this._metaResolve) this._metaResolve();
     }
 
-    // Each packet: 8B pts_and_flags + 4B size + payload
+    // Parse frame packets
     while (this._videoBuf.length >= 12) {
+      // In scrcpy 5.x, in-band size/rotation packet starts with bit 31 set (12 bytes, no payload)
+      if (this._v5Protocol && (this._videoBuf.readUInt32BE(0) & 0x80000000) !== 0) {
+        this.width = this._videoBuf.readUInt32BE(4);
+        this.height = this._videoBuf.readUInt32BE(8);
+        this._videoBuf = this._videoBuf.subarray(12);
+        for (const ws of this.clients) {
+          ws.sendJson({
+            type: 'meta',
+            width: this.width,
+            height: this.height,
+            codec: 'h264',
+            hasControl: Boolean(this.controlSocket && !this.controlSocket.destroyed),
+          });
+        }
+        continue;
+      }
+
       const ptsAndFlags = this._videoBuf.readBigUInt64BE(0);
       const packetSize = this._videoBuf.readUInt32BE(8);
       if (packetSize > 16 * 1024 * 1024) {
@@ -377,8 +411,15 @@ export class ScrcpySession extends EventEmitter {
       const payload = this._videoBuf.subarray(12, 12 + packetSize);
       this._videoBuf = this._videoBuf.subarray(12 + packetSize);
 
-      const isConfig = (ptsAndFlags & (1n << 63n)) !== 0n;
-      const isKeyFrame = (ptsAndFlags & (1n << 62n)) !== 0n;
+      let isConfig;
+      let isKeyFrame;
+      if (this._v5Protocol) {
+        isConfig = (ptsAndFlags & (1n << 62n)) !== 0n;
+        isKeyFrame = (ptsAndFlags & (1n << 61n)) !== 0n;
+      } else {
+        isConfig = (ptsAndFlags & (1n << 63n)) !== 0n;
+        isKeyFrame = (ptsAndFlags & (1n << 62n)) !== 0n;
+      }
       const flags = (isConfig ? 1 : 0) | (isKeyFrame ? 2 : 0);
 
       // Packet format sent over WebSocket:
