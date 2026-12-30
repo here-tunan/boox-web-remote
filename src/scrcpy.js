@@ -105,51 +105,48 @@ function connectSocket(port, timeoutMs = 1500) {
   });
 }
 
-function readExact(socket, length, timeoutMs = 5000) {
+function connectAndWaitDummyByte(port, timeoutMs = 1500) {
   return new Promise((resolve, reject) => {
-    let chunks = [];
-    let total = 0;
+    let settled = false;
+    let buf = Buffer.alloc(0);
+    const socket = net.createConnection({ host: '127.0.0.1', port });
 
     const timer = setTimeout(() => {
-      cleanup();
-      reject(new Error('Timed out reading from scrcpy socket'));
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      reject(new Error('dummy byte timeout'));
     }, timeoutMs);
 
-    function cleanup() {
+    function fail(err) {
+      if (settled) return;
+      settled = true;
       clearTimeout(timer);
-      socket.off('data', onData);
-      socket.off('error', onError);
-      socket.off('close', onClose);
-    }
-
-    function onError(err) {
-      cleanup();
+      socket.destroy();
       reject(err);
     }
 
-    function onClose() {
-      cleanup();
-      reject(new Error('scrcpy socket closed before reading header'));
-    }
+    socket.once('connect', () => {
+      socket.setNoDelay(true);
+    });
 
-    function onData(chunk) {
-      chunks.push(chunk);
-      total += chunk.length;
-      if (total >= length) {
-        cleanup();
-        const combined = Buffer.concat(chunks);
-        const exact = combined.subarray(0, length);
-        const rest = combined.subarray(length);
-        if (rest.length > 0) {
-          socket.unshift(rest);
-        }
-        resolve(exact);
+    socket.on('data', (chunk) => {
+      if (settled) return;
+      buf = buf.length ? Buffer.concat([buf, chunk]) : chunk;
+      if (buf.length >= 1) {
+        settled = true;
+        clearTimeout(timer);
+        // Pause and hand over any remaining bytes explicitly (no unshift!)
+        socket.pause();
+        socket.removeAllListeners('data');
+        socket.removeAllListeners('error');
+        socket.removeAllListeners('close');
+        resolve({ socket, leftover: buf.subarray(1) });
       }
-    }
+    });
 
-    socket.on('data', onData);
-    socket.once('error', onError);
-    socket.once('close', onClose);
+    socket.once('error', fail);
+    socket.once('close', () => fail(new Error('socket closed before dummy byte')));
   });
 }
 
@@ -172,8 +169,12 @@ export class ScrcpySession extends EventEmitter {
     this.width = 0;
     this.height = 0;
     this.lastConfigFrame = null;
+    this.lastKeyFrame = null;
     this.clients = new Set();
     this._videoBuf = Buffer.alloc(0);
+    this._phase = 'meta'; // 'meta' -> 'frames'
+    this._metaResolve = null;
+    this._metaReject = null;
     this._serverLogs = [];
   }
 
@@ -227,23 +228,25 @@ export class ScrcpySession extends EventEmitter {
     this.proc.on('exit', (code) => {
       if (!this.closed) {
         const detail = this._serverLogs.slice(-3).join(' | ');
-        this.emit('error', new Error(`scrcpy-server exited (${code})${detail ? `: ${detail}` : ''}`));
+        const err = new Error(`scrcpy-server exited (${code})${detail ? `: ${detail}` : ''}`);
+        if (this._metaReject) {
+          this._metaReject(err);
+          this._metaReject = null;
+          this._metaResolve = null;
+        }
+        this.emit('error', err);
         this.stop();
       }
     });
 
     // 4. Connect video socket and verify dummy byte (retries while server boots)
     const deadline = Date.now() + 8000;
-    let connected = false;
+    let videoConn = null;
     let lastErr = null;
 
     while (Date.now() < deadline && !this.closed) {
       try {
-        const sock = await connectSocket(this.localPort, 1200);
-        // Wait for dummy byte (0x00) to confirm scrcpy-server accepted the socket
-        await readExact(sock, 1, 1500);
-        this.videoSocket = sock;
-        connected = true;
+        videoConn = await connectAndWaitDummyByte(this.localPort, 1500);
         break;
       } catch (err) {
         lastErr = err;
@@ -251,7 +254,7 @@ export class ScrcpySession extends EventEmitter {
       }
     }
 
-    if (!connected || !this.videoSocket) {
+    if (!videoConn) {
       const detail = this._serverLogs.slice(-3).join(' | ');
       await this.stop();
       throw new Error(
@@ -259,31 +262,61 @@ export class ScrcpySession extends EventEmitter {
       );
     }
 
-    // 5. Connect control socket
+    this.videoSocket = videoConn.socket;
+
+    // 5. Connect control socket (scrcpy-server waits for control accept before sending codec meta)
     try {
-      this.controlSocket = await connectSocket(this.localPort, 2000);
-      this.controlSocket.on('error', () => {
-        // Control socket errors shouldn't crash the process
-      });
+      this.controlSocket = await connectSocket(this.localPort, 2500);
+      this.controlSocket.on('error', () => {});
     } catch {
       this.controlSocket = null;
     }
 
-    // 6. Read 12-byte codec header: codec_id(4), width(4), height(4)
-    const codecMeta = await readExact(this.videoSocket, 12, 5000);
-    const codecId = codecMeta.subarray(0, 4).toString('ascii');
-    this.width = codecMeta.readUInt32BE(4);
-    this.height = codecMeta.readUInt32BE(8);
+    // 6. Attach unified data parser (zero unshift, zero lost bytes) and wait for 12-byte codec meta
+    const metaPromise = new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this._metaResolve = null;
+        this._metaReject = null;
+        reject(new Error('Timed out waiting for scrcpy codec header'));
+      }, 6000);
 
-    if (codecId !== 'h264') {
-      await this.stop();
-      throw new Error(`Unexpected video codec from scrcpy: ${codecId}`);
-    }
+      this._metaResolve = () => {
+        clearTimeout(timer);
+        this._metaResolve = null;
+        this._metaReject = null;
+        resolve();
+      };
+      this._metaReject = (err) => {
+        clearTimeout(timer);
+        this._metaResolve = null;
+        this._metaReject = null;
+        reject(err);
+      };
+    });
 
-    // 7. Stream video packets
     this.videoSocket.on('data', (chunk) => this._onVideoData(chunk));
-    this.videoSocket.on('close', () => this.stop());
-    this.videoSocket.on('error', () => this.stop());
+    this.videoSocket.on('close', () => {
+      if (this._metaReject) {
+        this._metaReject(new Error('scrcpy video socket closed before codec header'));
+      }
+      this.stop();
+    });
+    this.videoSocket.on('error', (err) => {
+      if (this._metaReject) {
+        this._metaReject(err);
+      }
+      this.stop();
+    });
+
+    if (videoConn.leftover && videoConn.leftover.length > 0) {
+      this._onVideoData(videoConn.leftover);
+    }
+    this.videoSocket.resume();
+
+    await metaPromise;
+    console.log(
+      `[scrcpy ${this.serial || 'default'}] streaming H.264 ${this.width}x${this.height} (control=${Boolean(this.controlSocket)})`
+    );
   }
 
   addClient(ws) {
@@ -295,8 +328,12 @@ export class ScrcpySession extends EventEmitter {
       codec: 'h264',
       hasControl: Boolean(this.controlSocket && !this.controlSocket.destroyed),
     });
+    // Replay cached SPS/PPS config + most recent keyframe so static e-ink screens render immediately
     if (this.lastConfigFrame) {
       ws.sendBinary(this.lastConfigFrame);
+    }
+    if (this.lastKeyFrame) {
+      ws.sendBinary(this.lastKeyFrame);
     }
   }
 
@@ -306,6 +343,26 @@ export class ScrcpySession extends EventEmitter {
 
   _onVideoData(chunk) {
     this._videoBuf = this._videoBuf.length ? Buffer.concat([this._videoBuf, chunk]) : chunk;
+
+    if (this._phase === 'meta') {
+      if (this._videoBuf.length < 12) return;
+      const codecMeta = this._videoBuf.subarray(0, 12);
+      this._videoBuf = this._videoBuf.subarray(12);
+
+      const codecId = codecMeta.subarray(0, 4).toString('ascii');
+      this.width = codecMeta.readUInt32BE(4);
+      this.height = codecMeta.readUInt32BE(8);
+
+      if (codecId !== 'h264') {
+        const err = new Error(`Unexpected video codec from scrcpy: ${codecId}`);
+        if (this._metaReject) this._metaReject(err);
+        this.stop();
+        return;
+      }
+
+      this._phase = 'frames';
+      if (this._metaResolve) this._metaResolve();
+    }
 
     // Each packet: 8B pts_and_flags + 4B size + payload
     while (this._videoBuf.length >= 12) {
@@ -337,6 +394,9 @@ export class ScrcpySession extends EventEmitter {
 
       if (isConfig) {
         this.lastConfigFrame = frame;
+        this.lastKeyFrame = null;
+      } else if (isKeyFrame) {
+        this.lastKeyFrame = frame;
       }
 
       for (const ws of this.clients) {
@@ -374,8 +434,12 @@ export class ScrcpySession extends EventEmitter {
     msg.writeInt32BE(actionButton, 24);
     msg.writeInt32BE(buttons, 28);
 
-    this.controlSocket.write(msg);
-    return true;
+    try {
+      this.controlSocket.write(msg);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   async stop() {

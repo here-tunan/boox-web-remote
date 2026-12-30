@@ -226,6 +226,7 @@ function startScrcpyStream() {
             state.screenHeight = msg.height;
             resolutionInfo.textContent = `Resolution: ${msg.width} × ${msg.height}`;
           }
+          latencyInfo.textContent = 'Live Video: waiting for first frame…';
         } else if (msg.type === 'error') {
           showToast(`Live stream error: ${msg.message}`);
           switchToPngFallback();
