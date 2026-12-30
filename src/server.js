@@ -15,6 +15,8 @@ import {
   swipe,
   tap,
 } from './adb.js';
+import { attachScrcpyClient, checkScrcpyAvailable } from './scrcpy.js';
+import { acceptWebSocket } from './ws.js';
 
 const __dirname = fileURLToPath(new URL('.', import.meta.url));
 const PUBLIC_DIR = join(__dirname, '..', 'public');
@@ -30,6 +32,19 @@ const MIME_TYPES = {
   '.png': 'image/png',
   '.ico': 'image/x-icon',
 };
+
+// Short-lived device cache so every tap/frame doesn't spawn an extra `adb devices` process
+let deviceCache = { at: 0, devices: [] };
+const DEVICE_CACHE_TTL_MS = 2500;
+
+async function getCachedDevices(force = false) {
+  if (!force && Date.now() - deviceCache.at < DEVICE_CACHE_TTL_MS) {
+    return deviceCache.devices;
+  }
+  const devices = await listDevices();
+  deviceCache = { at: Date.now(), devices };
+  return devices;
+}
 
 function sendJson(res, status, data) {
   const body = JSON.stringify(data);
@@ -55,14 +70,25 @@ async function readJsonBody(req) {
 }
 
 async function resolveTargetSerial(requestedSerial) {
-  const devices = await listDevices();
-  const ready = devices.filter((d) => d.state === 'device');
+  let devices = await getCachedDevices(false);
+  let ready = devices.filter((d) => d.state === 'device');
+
   if (requestedSerial) {
-    const found = ready.find((d) => d.serial === requestedSerial);
+    let found = ready.find((d) => d.serial === requestedSerial);
+    if (!found) {
+      devices = await getCachedDevices(true);
+      ready = devices.filter((d) => d.state === 'device');
+      found = ready.find((d) => d.serial === requestedSerial);
+    }
     if (!found) {
       throw new Error(`Device "${requestedSerial}" is not connected or not authorized.`);
     }
     return found.serial;
+  }
+
+  if (ready.length === 0) {
+    devices = await getCachedDevices(true);
+    ready = devices.filter((d) => d.state === 'device');
   }
   if (ready.length === 0) {
     throw new Error('No authorized BOOX/Android device connected.');
@@ -75,17 +101,17 @@ async function handleApi(req, res, url) {
 
   try {
     if (req.method === 'GET' && pathname === '/api/status') {
-      const adb = await checkAdbAvailable();
+      const [adb, scrcpy] = await Promise.all([checkAdbAvailable(), checkScrcpyAvailable()]);
       let devices = [];
       let error = null;
       if (adb.available) {
         try {
-          devices = await listDevices();
+          devices = await getCachedDevices(true);
         } catch (err) {
           error = err.message;
         }
       }
-      return sendJson(res, 200, { adb, devices, error });
+      return sendJson(res, 200, { adb, scrcpy, devices, error });
     }
 
     if (req.method === 'GET' && pathname === '/api/frame') {
@@ -162,12 +188,14 @@ async function handleApi(req, res, url) {
     if (req.method === 'POST' && pathname === '/api/wifi/connect') {
       const body = await readJsonBody(req);
       const result = await connectWifi(body.address);
+      deviceCache.at = 0;
       return sendJson(res, 200, { ok: true, ...result });
     }
 
     if (req.method === 'POST' && pathname === '/api/wifi/disconnect') {
       const body = await readJsonBody(req);
       const result = await disconnectWifi(body.address);
+      deviceCache.at = 0;
       return sendJson(res, 200, { ok: true, ...result });
     }
 
@@ -213,6 +241,26 @@ const server = http.createServer((req, res) => {
     handleApi(req, res, url);
   } else {
     handleStatic(req, res, url);
+  }
+});
+
+server.on('upgrade', async (req, socket, head) => {
+  const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+  if (url.pathname !== '/ws/stream') {
+    socket.write('HTTP/1.1 404 Not Found\r\n\r\n');
+    socket.destroy();
+    return;
+  }
+
+  const ws = acceptWebSocket(req, socket, head);
+  if (!ws) return;
+
+  try {
+    const serial = await resolveTargetSerial(url.searchParams.get('serial'));
+    await attachScrcpyClient(serial, ws);
+  } catch (err) {
+    ws.sendJson({ type: 'error', message: err.message });
+    ws.close(1011);
   }
 });
 

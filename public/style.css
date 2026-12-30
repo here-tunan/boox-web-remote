@@ -187,6 +187,7 @@ input[type="text"]:focus {
   cursor: crosshair;
 }
 
+#screenCanvas,
 #screenImg {
   display: none;
   max-width: 100%;
@@ -196,6 +197,7 @@ input[type="text"]:focus {
   object-fit: contain;
 }
 
+#screenCanvas.visible,
 #screenImg.visible {
   display: block;
 }

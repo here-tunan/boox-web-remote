@@ -1,3 +1,5 @@
+const screenCanvas = document.getElementById('screenCanvas');
+const screenCtx = screenCanvas.getContext('2d', { alpha: false });
 const screenImg = document.getElementById('screenImg');
 const screenWrap = document.getElementById('screenWrap');
 const gestureOverlay = document.getElementById('gestureOverlay');
@@ -9,6 +11,8 @@ const deviceSelect = document.getElementById('deviceSelect');
 const statusBadge = document.getElementById('statusBadge');
 const resolutionInfo = document.getElementById('resolutionInfo');
 const latencyInfo = document.getElementById('latencyInfo');
+const streamEngineSelect = document.getElementById('streamEngine');
+const pngRefreshRow = document.getElementById('pngRefreshRow');
 const refreshModeSelect = document.getElementById('refreshMode');
 const refreshNowBtn = document.getElementById('refreshNowBtn');
 const screenshotBtn = document.getElementById('screenshotBtn');
@@ -24,9 +28,13 @@ const wifiAddress = document.getElementById('wifiAddress');
 const wifiStatus = document.getElementById('wifiStatus');
 const toastEl = document.getElementById('toast');
 
+const SUPPORTS_WEBCODECS = typeof window.VideoDecoder === 'function' && typeof window.EncodedVideoChunk === 'function';
+
 const state = {
   serial: '',
   connected: false,
+  scrcpyAvailable: false,
+  activeEngine: 'png', // 'scrcpy' | 'png'
   screenWidth: 0,
   screenHeight: 0,
   lastEtag: '',
@@ -35,7 +43,19 @@ const state = {
   frameInflight: false,
   burstUntil: 0,
   pointerStart: null,
+  pointerDownLive: false,
+  lastMoveSent: 0,
   wheelCooldown: 0,
+  offlineStreak: 0,
+  // scrcpy WebSocket + WebCodecs state
+  ws: null,
+  wsHasControl: false,
+  decoder: null,
+  h264Config: null,
+  hasKeyFrame: false,
+  frameCount: 0,
+  fpsWindowStart: 0,
+  timestampUs: 0,
 };
 
 let toastTimer = null;
@@ -43,12 +63,16 @@ function showToast(message) {
   toastEl.textContent = message;
   toastEl.classList.remove('hidden');
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => toastEl.classList.add('hidden'), 2400);
+  toastTimer = setTimeout(() => toastEl.classList.add('hidden'), 2600);
 }
 
 function setBadge(text, variant) {
   statusBadge.textContent = text;
   statusBadge.className = `badge badge-${variant}`;
+}
+
+function getActiveDisplayElement() {
+  return state.activeEngine === 'scrcpy' ? screenCanvas : screenImg;
 }
 
 async function apiPost(path, payload = {}) {
@@ -64,7 +88,239 @@ async function apiPost(path, payload = {}) {
   return data;
 }
 
+// ---------- H.264 SPS parsing + WebCodecs VideoDecoder ----------
+
+function extractAvcCodecString(annexB) {
+  for (let i = 0; i < annexB.length - 6; i++) {
+    let startLen = 0;
+    if (annexB[i] === 0 && annexB[i + 1] === 0 && annexB[i + 2] === 1) {
+      startLen = 3;
+    } else if (annexB[i] === 0 && annexB[i + 1] === 0 && annexB[i + 2] === 0 && annexB[i + 3] === 1) {
+      startLen = 4;
+    }
+    if (startLen > 0) {
+      const nalStart = i + startLen;
+      const nalType = annexB[nalStart] & 0x1f;
+      if (nalType === 7 && nalStart + 3 < annexB.length) {
+        const p = annexB[nalStart + 1].toString(16).padStart(2, '0').toUpperCase();
+        const c = annexB[nalStart + 2].toString(16).padStart(2, '0').toUpperCase();
+        const l = annexB[nalStart + 3].toString(16).padStart(2, '0').toUpperCase();
+        return `avc1.${p}${c}${l}`;
+      }
+    }
+  }
+  return 'avc1.42E01E';
+}
+
+function concatBytes(a, b) {
+  const out = new Uint8Array(a.length + b.length);
+  out.set(a, 0);
+  out.set(b, a.length);
+  return out;
+}
+
+function closeDecoder() {
+  if (state.decoder) {
+    try {
+      if (state.decoder.state !== 'closed') {
+        state.decoder.close();
+      }
+    } catch {}
+    state.decoder = null;
+  }
+  state.h264Config = null;
+  state.hasKeyFrame = false;
+  state.timestampUs = 0;
+}
+
+function ensureDecoder(codecString) {
+  closeDecoder();
+  state.decoder = new VideoDecoder({
+    output: (frame) => {
+      const w = frame.displayWidth || frame.codedWidth;
+      const h = frame.displayHeight || frame.codedHeight;
+      if (w && h) {
+        if (screenCanvas.width !== w || screenCanvas.height !== h) {
+          screenCanvas.width = w;
+          screenCanvas.height = h;
+        }
+        state.screenWidth = w;
+        state.screenHeight = h;
+        resolutionInfo.textContent = `Resolution: ${w} × ${h}`;
+      }
+      screenCtx.drawImage(frame, 0, 0);
+      frame.close();
+
+      screenCanvas.classList.add('visible');
+      screenImg.classList.remove('visible');
+      emptyState.classList.add('hidden');
+
+      state.frameCount++;
+      const now = performance.now();
+      if (!state.fpsWindowStart) state.fpsWindowStart = now;
+      if (now - state.fpsWindowStart >= 1000) {
+        const fps = Math.round((state.frameCount * 1000) / (now - state.fpsWindowStart));
+        latencyInfo.textContent = `Live Video: ${fps} FPS · H.264`;
+        state.frameCount = 0;
+        state.fpsWindowStart = now;
+      } else if (latencyInfo.textContent.startsWith('Connecting')) {
+        latencyInfo.textContent = 'Live Video: Active · H.264';
+      }
+    },
+    error: (err) => {
+      console.error('WebCodecs decoder error:', err);
+      latencyInfo.textContent = `Decoder error: ${err.message}`;
+    },
+  });
+
+  state.decoder.configure({
+    codec: codecString,
+    optimizeForLatency: true,
+  });
+}
+
+function stopScrcpyStream() {
+  if (state.ws) {
+    try {
+      state.ws.onclose = null;
+      state.ws.onerror = null;
+      state.ws.onmessage = null;
+      state.ws.close();
+    } catch {}
+    state.ws = null;
+  }
+  state.wsHasControl = false;
+  closeDecoder();
+}
+
+function startScrcpyStream() {
+  stopScrcpyStream();
+  clearTimeout(state.pollingTimer);
+
+  if (!SUPPORTS_WEBCODECS) {
+    showToast('Browser does not support WebCodecs; switching to PNG mode');
+    switchToPngFallback();
+    return;
+  }
+
+  state.activeEngine = 'scrcpy';
+  pngRefreshRow.classList.add('hidden');
+  latencyInfo.textContent = 'Connecting live video stream…';
+
+  const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const query = state.serial ? `?serial=${encodeURIComponent(state.serial)}` : '';
+  const ws = new WebSocket(`${proto}//${window.location.host}/ws/stream${query}`);
+  ws.binaryType = 'arraybuffer';
+  state.ws = ws;
+  state.frameCount = 0;
+  state.fpsWindowStart = 0;
+
+  ws.onmessage = (event) => {
+    if (typeof event.data === 'string') {
+      try {
+        const msg = JSON.parse(event.data);
+        if (msg.type === 'meta') {
+          state.wsHasControl = Boolean(msg.hasControl);
+          if (msg.width && msg.height) {
+            state.screenWidth = msg.width;
+            state.screenHeight = msg.height;
+            resolutionInfo.textContent = `Resolution: ${msg.width} × ${msg.height}`;
+          }
+        } else if (msg.type === 'error') {
+          showToast(`Live stream error: ${msg.message}`);
+          switchToPngFallback();
+        }
+      } catch {}
+      return;
+    }
+
+    const buf = new Uint8Array(event.data);
+    if (buf.length < 10) return;
+    const flags = buf[0];
+    const isConfig = (flags & 1) !== 0;
+    const isKeyFrame = (flags & 2) !== 0;
+    const payload = buf.subarray(9);
+
+    if (isConfig) {
+      state.h264Config = new Uint8Array(payload);
+      const codec = extractAvcCodecString(state.h264Config);
+      ensureDecoder(codec);
+      state.hasKeyFrame = false;
+      return;
+    }
+
+    if (!state.decoder || state.decoder.state !== 'configured') return;
+    if (!isKeyFrame && !state.hasKeyFrame) return;
+
+    let chunkData = payload;
+    if (isKeyFrame) {
+      state.hasKeyFrame = true;
+      if (state.h264Config) {
+        chunkData = concatBytes(state.h264Config, payload);
+      }
+    }
+
+    try {
+      state.timestampUs += 33333;
+      const chunk = new EncodedVideoChunk({
+        type: isKeyFrame ? 'key' : 'delta',
+        timestamp: state.timestampUs,
+        data: chunkData,
+      });
+      state.decoder.decode(chunk);
+    } catch (err) {
+      console.error('Decode chunk failed:', err);
+    }
+  };
+
+  ws.onerror = () => {
+    if (state.ws === ws) {
+      latencyInfo.textContent = 'Live stream error; falling back to PNG…';
+    }
+  };
+
+  ws.onclose = () => {
+    if (state.ws !== ws) return;
+    state.ws = null;
+    state.wsHasControl = false;
+    closeDecoder();
+    if (state.connected && getDesiredEngine() === 'scrcpy') {
+      latencyInfo.textContent = 'Live stream closed. Click Refresh (R) to reconnect.';
+    }
+  };
+}
+
+function switchToPngFallback() {
+  stopScrcpyStream();
+  state.activeEngine = 'png';
+  pngRefreshRow.classList.remove('hidden');
+  screenCanvas.classList.remove('visible');
+  state.lastEtag = '';
+  if (state.connected) {
+    fetchFrame(true);
+  }
+}
+
+function getDesiredEngine() {
+  const pref = streamEngineSelect.value;
+  if (pref === 'png') return 'png';
+  if (pref === 'scrcpy') return 'scrcpy';
+  return state.scrcpyAvailable && SUPPORTS_WEBCODECS ? 'scrcpy' : 'png';
+}
+
+function startPreferredStream() {
+  if (!state.connected) return;
+  if (getDesiredEngine() === 'scrcpy') {
+    startScrcpyStream();
+  } else {
+    switchToPngFallback();
+  }
+}
+
+// ---------- Crisp PNG (screencap) mode with zero-flicker pre-decode ----------
+
 function triggerBurst(durationMs = 1800) {
+  if (state.activeEngine !== 'png') return;
   state.burstUntil = Math.max(state.burstUntil, Date.now() + durationMs);
   if (refreshModeSelect.value !== 'manual') {
     scheduleNextFrame(120);
@@ -73,7 +329,7 @@ function triggerBurst(durationMs = 1800) {
 
 function scheduleNextFrame(delayOverride) {
   clearTimeout(state.pollingTimer);
-  if (!state.connected) return;
+  if (!state.connected || state.activeEngine !== 'png') return;
 
   const mode = refreshModeSelect.value;
   if (mode === 'manual' && delayOverride === undefined) return;
@@ -83,7 +339,6 @@ function scheduleNextFrame(delayOverride) {
     if (mode === 'fast') {
       delay = 140;
     } else {
-      // Adaptive E-ink mode: fast right after user input, calm when idle
       delay = Date.now() < state.burstUntil ? 220 : 1200;
     }
   }
@@ -92,7 +347,7 @@ function scheduleNextFrame(delayOverride) {
 }
 
 async function fetchFrame(force = false) {
-  if (!state.connected || state.frameInflight) return;
+  if (!state.connected || state.activeEngine !== 'png' || state.frameInflight) return;
   state.frameInflight = true;
 
   const start = performance.now();
@@ -107,7 +362,7 @@ async function fetchFrame(force = false) {
 
     if (res.status === 304) {
       const elapsed = Math.round(performance.now() - start);
-      latencyInfo.textContent = `Frame: unchanged (${elapsed} ms)`;
+      latencyInfo.textContent = `PNG: unchanged (${elapsed} ms)`;
       return;
     }
 
@@ -121,10 +376,18 @@ async function fetchFrame(force = false) {
     const etag = res.headers.get('ETag') || '';
     const blob = await res.blob();
 
-    if (state.objectUrl) {
-      URL.revokeObjectURL(state.objectUrl);
+    // Pre-decode offscreen before swapping src to prevent white flicker
+    const nextUrl = URL.createObjectURL(blob);
+    const preload = new Image();
+    preload.src = nextUrl;
+    try {
+      await preload.decode();
+    } catch {
+      // Fallback if decode() is unsupported on a frame
     }
-    state.objectUrl = URL.createObjectURL(blob);
+
+    const prevUrl = state.objectUrl;
+    state.objectUrl = nextUrl;
     state.lastEtag = etag;
     if (w && h) {
       state.screenWidth = w;
@@ -132,12 +395,17 @@ async function fetchFrame(force = false) {
       resolutionInfo.textContent = `Resolution: ${w} × ${h}`;
     }
 
-    screenImg.src = state.objectUrl;
+    screenImg.src = nextUrl;
     screenImg.classList.add('visible');
+    screenCanvas.classList.remove('visible');
     emptyState.classList.add('hidden');
 
+    if (prevUrl) {
+      setTimeout(() => URL.revokeObjectURL(prevUrl), 250);
+    }
+
     const elapsed = Math.round(performance.now() - start);
-    latencyInfo.textContent = `Frame: ${elapsed} ms`;
+    latencyInfo.textContent = `PNG: ${elapsed} ms`;
   } catch (err) {
     latencyInfo.textContent = `Error: ${err.message}`;
   } finally {
@@ -146,13 +414,18 @@ async function fetchFrame(force = false) {
   }
 }
 
+// ---------- Device status polling ----------
+
 async function pollStatus() {
   try {
     const res = await fetch('/api/status', { cache: 'no-store' });
     const data = await res.json();
 
+    state.scrcpyAvailable = Boolean(data.scrcpy?.available);
+
     if (!data.adb?.available) {
       state.connected = false;
+      stopScrcpyStream();
       clearTimeout(state.pollingTimer);
       setBadge('adb not installed', 'err');
       adbMissingBox.classList.remove('hidden');
@@ -160,6 +433,7 @@ async function pollStatus() {
       emptyDesc.textContent = data.adb?.error || 'Android Platform Tools (adb) is required.';
       emptyState.classList.remove('hidden');
       screenImg.classList.remove('visible');
+      screenCanvas.classList.remove('visible');
       deviceSelect.innerHTML = '<option value="">adb missing</option>';
       return;
     }
@@ -168,19 +442,24 @@ async function pollStatus() {
     const devices = data.devices || [];
 
     if (devices.length === 0) {
+      state.offlineStreak++;
+      // Tolerate 1 transient poll miss so brief Wi-Fi jitter doesn't blank the screen
+      if (state.connected && state.offlineStreak < 2) return;
+
       state.connected = false;
       state.serial = '';
+      stopScrcpyStream();
       clearTimeout(state.pollingTimer);
       setBadge('No device', 'idle');
       emptyTitle.textContent = 'Waiting for BOOX device…';
       emptyDesc.textContent = 'Connect your BOOX via USB-C (or Wi-Fi ADB) to begin.';
       emptyState.classList.remove('hidden');
       screenImg.classList.remove('visible');
+      screenCanvas.classList.remove('visible');
       deviceSelect.innerHTML = '<option value="">No devices found</option>';
       return;
     }
 
-    // Update dropdown options if changed
     const currentOptions = Array.from(deviceSelect.options).map((o) => o.value).join(',');
     const nextOptions = devices.map((d) => d.serial).join(',');
     if (currentOptions !== nextOptions) {
@@ -201,7 +480,11 @@ async function pollStatus() {
     deviceSelect.value = chosen.serial;
 
     if (chosen.state !== 'device') {
+      state.offlineStreak++;
+      if (state.connected && state.offlineStreak < 2) return;
+
       state.connected = false;
+      stopScrcpyStream();
       clearTimeout(state.pollingTimer);
       setBadge(chosen.state === 'unauthorized' ? 'Tap Allow on BOOX' : chosen.state, 'warn');
       emptyTitle.textContent =
@@ -212,24 +495,29 @@ async function pollStatus() {
         'Check your BOOX screen and tap "Allow" on the USB debugging dialog.';
       emptyState.classList.remove('hidden');
       screenImg.classList.remove('visible');
+      screenCanvas.classList.remove('visible');
       return;
     }
 
+    state.offlineStreak = 0;
     const wasConnected = state.connected;
     state.connected = true;
-    setBadge(`Connected · ${chosen.connection.toUpperCase()}`, 'ok');
+    const engineTag = state.activeEngine === 'scrcpy' ? 'Live' : 'PNG';
+    setBadge(`Connected · ${chosen.connection.toUpperCase()} · ${engineTag}`, 'ok');
 
     if (!wasConnected) {
-      state.lastEtag = '';
-      fetchFrame(true);
+      startPreferredStream();
     }
-  } catch (err) {
+  } catch {
     setBadge('Server offline', 'err');
   }
 }
 
+// ---------- Pointer & Gesture Mapping ----------
+
 function mapPointerToDevice(clientX, clientY) {
-  const rect = screenImg.getBoundingClientRect();
+  const el = getActiveDisplayElement();
+  const rect = el.getBoundingClientRect();
   if (!rect.width || !rect.height || !state.screenWidth || !state.screenHeight) {
     return null;
   }
@@ -254,7 +542,7 @@ function drawTapFeedback(x, y) {
   circle.setAttribute('stroke', '#1e1d1a');
   circle.setAttribute('stroke-width', '2');
   gestureOverlay.appendChild(circle);
-  setTimeout(() => circle.remove(), 350);
+  setTimeout(() => circle.remove(), 300);
 }
 
 function drawSwipePreview(x1, y1, x2, y2) {
@@ -271,53 +559,100 @@ function drawSwipePreview(x1, y1, x2, y2) {
   gestureOverlay.appendChild(line);
 }
 
-screenImg.addEventListener('pointerdown', (e) => {
-  if (e.button !== 0 || !state.connected) return;
-  const pt = mapPointerToDevice(e.clientX, e.clientY);
-  if (!pt) return;
-  screenImg.setPointerCapture(e.pointerId);
-  state.pointerStart = { ...pt, time: Date.now() };
-});
-
-screenImg.addEventListener('pointermove', (e) => {
-  if (!state.pointerStart) return;
-  const pt = mapPointerToDevice(e.clientX, e.clientY);
-  if (!pt) return;
-  const dist = Math.hypot(pt.viewX - state.pointerStart.viewX, pt.viewY - state.pointerStart.viewY);
-  if (dist > 10) {
-    drawSwipePreview(state.pointerStart.viewX, state.pointerStart.viewY, pt.viewX, pt.viewY);
+function sendLiveTouch(action, pt) {
+  if (!state.ws || state.ws.readyState !== WebSocket.OPEN || !state.wsHasControl) {
+    return false;
   }
-});
+  state.ws.send(
+    JSON.stringify({
+      type: 'touch',
+      action,
+      pointerId: 1,
+      x: pt.devX,
+      y: pt.devY,
+      width: state.screenWidth,
+      height: state.screenHeight,
+    })
+  );
+  return true;
+}
 
-screenImg.addEventListener('pointerup', async (e) => {
-  if (!state.pointerStart) return;
-  const start = state.pointerStart;
-  state.pointerStart = null;
-  gestureOverlay.innerHTML = '';
+function bindPointerHandlers(el) {
+  el.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0 || !state.connected) return;
+    const pt = mapPointerToDevice(e.clientX, e.clientY);
+    if (!pt) return;
+    el.setPointerCapture(e.pointerId);
+    state.pointerStart = { ...pt, time: Date.now() };
 
-  const end = mapPointerToDevice(e.clientX, e.clientY);
-  if (!end) return;
-
-  const dist = Math.hypot(end.viewX - start.viewX, end.viewY - start.viewY);
-  try {
-    if (dist < 12) {
-      drawTapFeedback(end.viewX, end.viewY);
-      await apiPost('/api/tap', { x: end.devX, y: end.devY });
+    if (state.activeEngine === 'scrcpy' && sendLiveTouch(0, pt)) {
+      state.pointerDownLive = true;
+      drawTapFeedback(pt.viewX, pt.viewY);
     } else {
-      const durationMs = Math.min(700, Math.max(120, Date.now() - start.time));
-      await apiPost('/api/swipe', {
-        x1: start.devX,
-        y1: start.devY,
-        x2: end.devX,
-        y2: end.devY,
-        durationMs,
-      });
+      state.pointerDownLive = false;
     }
-    triggerBurst(2000);
-  } catch (err) {
-    showToast(err.message);
-  }
-});
+  });
+
+  el.addEventListener('pointermove', (e) => {
+    if (!state.pointerStart) return;
+    const pt = mapPointerToDevice(e.clientX, e.clientY);
+    if (!pt) return;
+
+    if (state.pointerDownLive) {
+      const now = performance.now();
+      if (now - state.lastMoveSent >= 16) {
+        state.lastMoveSent = now;
+        sendLiveTouch(2, pt);
+      }
+      return;
+    }
+
+    const dist = Math.hypot(pt.viewX - state.pointerStart.viewX, pt.viewY - state.pointerStart.viewY);
+    if (dist > 10) {
+      drawSwipePreview(state.pointerStart.viewX, state.pointerStart.viewY, pt.viewX, pt.viewY);
+    }
+  });
+
+  el.addEventListener('pointerup', async (e) => {
+    if (!state.pointerStart) return;
+    const start = state.pointerStart;
+    const wasLive = state.pointerDownLive;
+    state.pointerStart = null;
+    state.pointerDownLive = false;
+    gestureOverlay.innerHTML = '';
+
+    const end = mapPointerToDevice(e.clientX, e.clientY);
+    if (!end) return;
+
+    if (wasLive) {
+      sendLiveTouch(1, end);
+      return;
+    }
+
+    const dist = Math.hypot(end.viewX - start.viewX, end.viewY - start.viewY);
+    try {
+      if (dist < 12) {
+        drawTapFeedback(end.viewX, end.viewY);
+        await apiPost('/api/tap', { x: end.devX, y: end.devY });
+      } else {
+        const durationMs = Math.min(700, Math.max(120, Date.now() - start.time));
+        await apiPost('/api/swipe', {
+          x1: start.devX,
+          y1: start.devY,
+          x2: end.devX,
+          y2: end.devY,
+          durationMs,
+        });
+      }
+      triggerBurst(2000);
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+}
+
+bindPointerHandlers(screenCanvas);
+bindPointerHandlers(screenImg);
 
 screenWrap.addEventListener(
   'wheel',
@@ -325,7 +660,7 @@ screenWrap.addEventListener(
     if (!state.connected || !state.screenWidth || !state.screenHeight) return;
     e.preventDefault();
     const now = Date.now();
-    if (now - state.wheelCooldown < 320) return;
+    if (now - state.wheelCooldown < 260) return;
     state.wheelCooldown = now;
 
     const cx = Math.round(state.screenWidth * 0.5);
@@ -334,7 +669,7 @@ screenWrap.addEventListener(
     const y2 = e.deltaY > 0 ? y1 - delta : y1 + delta;
 
     try {
-      await apiPost('/api/swipe', { x1: cx, y1, x2: cx, y2, durationMs: 220 });
+      await apiPost('/api/swipe', { x1: cx, y1, x2: cx, y2, durationMs: 180 });
       triggerBurst(1500);
     } catch (err) {
       showToast(err.message);
@@ -349,7 +684,6 @@ async function turnPage(direction) {
     return;
   }
   try {
-    // Swipe left for next page, swipe right for previous page — works across NeoReader, Kindle, WeRead, etc.
     if (state.screenWidth && state.screenHeight) {
       const y = Math.round(state.screenHeight * 0.5);
       const xStart = direction === 'next' ? Math.round(state.screenWidth * 0.8) : Math.round(state.screenWidth * 0.2);
@@ -381,17 +715,34 @@ document.querySelectorAll('[data-key]').forEach((btn) => {
   });
 });
 
+streamEngineSelect.addEventListener('change', () => {
+  if (state.connected) {
+    startPreferredStream();
+  }
+});
+
 refreshModeSelect.addEventListener('change', () => {
   scheduleNextFrame(100);
 });
 
-refreshNowBtn.addEventListener('click', () => fetchFrame(true));
+refreshNowBtn.addEventListener('click', () => {
+  if (!state.connected) {
+    pollStatus();
+  } else if (getDesiredEngine() === 'scrcpy') {
+    startScrcpyStream();
+  } else {
+    fetchFrame(true);
+  }
+});
+
 retryScanBtn.addEventListener('click', () => pollStatus());
 
 deviceSelect.addEventListener('change', () => {
   state.serial = deviceSelect.value;
   state.lastEtag = '';
-  if (state.connected) fetchFrame(true);
+  if (state.connected) {
+    startPreferredStream();
+  }
 });
 
 screenshotBtn.addEventListener('click', () => {
@@ -491,7 +842,7 @@ window.addEventListener('keydown', (e) => {
     apiPost('/api/key', { keycode: 'KEYCODE_BACK' }).then(() => triggerBurst(1600)).catch((err) => showToast(err.message));
   } else if (e.key === 'r' || e.key === 'R') {
     e.preventDefault();
-    fetchFrame(true);
+    refreshNowBtn.click();
   }
 });
 

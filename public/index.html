@@ -31,6 +31,7 @@
       <section class="stage-panel">
         <div class="bezel" id="screenBezel">
           <div class="screen-wrap" id="screenWrap">
+            <canvas id="screenCanvas" aria-label="BOOX live video stream"></canvas>
             <img id="screenImg" alt="BOOX live screen" draggable="false" />
             <svg id="gestureOverlay" class="gesture-overlay" aria-hidden="true"></svg>
 
@@ -91,18 +92,26 @@
 
         <section class="card">
           <div class="card-header">
-            <h2>Display Refresh</h2>
+            <h2>Display Stream</h2>
           </div>
           <div class="field-row">
-            <label for="refreshMode">Mode</label>
+            <label for="streamEngine">Engine</label>
+            <select id="streamEngine">
+              <option value="auto" selected>Auto (Live Video · scrcpy)</option>
+              <option value="scrcpy">Live Video (scrcpy · 30 FPS)</option>
+              <option value="png">Crisp PNG (screencap)</option>
+            </select>
+          </div>
+          <div class="field-row" id="pngRefreshRow">
+            <label for="refreshMode">PNG Poll</label>
             <select id="refreshMode">
               <option value="adaptive" selected>Adaptive (E-ink friendly)</option>
-              <option value="fast">Fast (~4–6 FPS)</option>
+              <option value="fast">Fast (~2–4 FPS)</option>
               <option value="manual">Manual only</option>
             </select>
           </div>
           <div class="btn-grid two-col">
-            <button id="refreshNowBtn" class="btn" type="button">Refresh Now (R)</button>
+            <button id="refreshNowBtn" class="btn" type="button">Reconnect / Refresh (R)</button>
             <button id="screenshotBtn" class="btn" type="button">Save PNG</button>
           </div>
         </section>

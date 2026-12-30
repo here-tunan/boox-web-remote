@@ -1,0 +1,459 @@
+import { execFile, spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import { EventEmitter } from 'node:events';
+import { existsSync } from 'node:fs';
+import net from 'node:net';
+import { resolveAdbPath } from './adb.js';
+
+const CANDIDATE_SCRCPY_BINS = [
+  process.env.SCRCPY_PATH,
+  '/opt/homebrew/bin/scrcpy',
+  '/usr/local/bin/scrcpy',
+  'scrcpy',
+].filter(Boolean);
+
+const CANDIDATE_SCRCPY_SERVERS = [
+  process.env.SCRCPY_SERVER_PATH,
+  '/opt/homebrew/share/scrcpy/scrcpy-server',
+  '/usr/local/share/scrcpy/scrcpy-server',
+].filter(Boolean);
+
+let cachedScrcpyInfo = null;
+
+function execFileAsync(bin, args, timeout = 8000) {
+  return new Promise((resolve, reject) => {
+    execFile(bin, args, { encoding: 'utf8', timeout }, (err, stdout, stderr) => {
+      if (err) {
+        const msg = (stderr || err.message || '').trim();
+        return reject(new Error(msg));
+      }
+      resolve(stdout);
+    });
+  });
+}
+
+export async function checkScrcpyAvailable() {
+  if (cachedScrcpyInfo && cachedScrcpyInfo.available) {
+    return cachedScrcpyInfo;
+  }
+
+  let serverPath = null;
+  for (const p of CANDIDATE_SCRCPY_SERVERS) {
+    if (existsSync(p)) {
+      serverPath = p;
+      break;
+    }
+  }
+  if (!serverPath) {
+    return { available: false, error: 'scrcpy-server not found (install via brew install scrcpy)' };
+  }
+
+  for (const bin of CANDIDATE_SCRCPY_BINS) {
+    try {
+      const out = await execFileAsync(bin, ['--version'], 3000);
+      const match = out.match(/scrcpy\s+([0-9]+(?:\.[0-9]+)*)/i);
+      if (match) {
+        cachedScrcpyInfo = {
+          available: true,
+          version: match[1],
+          serverPath,
+          binPath: bin,
+        };
+        return cachedScrcpyInfo;
+      }
+    } catch {
+      // try next candidate
+    }
+  }
+
+  return { available: false, error: 'scrcpy CLI not found in PATH or Homebrew' };
+}
+
+function getFreePort() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.unref();
+    srv.on('error', reject);
+    srv.listen(0, '127.0.0.1', () => {
+      const { port } = srv.address();
+      srv.close(() => resolve(port));
+    });
+  });
+}
+
+function sleep(ms) {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+function connectSocket(port, timeoutMs = 1500) {
+  return new Promise((resolve, reject) => {
+    const socket = net.createConnection({ host: '127.0.0.1', port });
+    const timer = setTimeout(() => {
+      socket.destroy();
+      reject(new Error('connect timeout'));
+    }, timeoutMs);
+
+    socket.once('connect', () => {
+      clearTimeout(timer);
+      socket.setNoDelay(true);
+      resolve(socket);
+    });
+    socket.once('error', (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+  });
+}
+
+function readExact(socket, length, timeoutMs = 5000) {
+  return new Promise((resolve, reject) => {
+    let chunks = [];
+    let total = 0;
+
+    const timer = setTimeout(() => {
+      cleanup();
+      reject(new Error('Timed out reading from scrcpy socket'));
+    }, timeoutMs);
+
+    function cleanup() {
+      clearTimeout(timer);
+      socket.off('data', onData);
+      socket.off('error', onError);
+      socket.off('close', onClose);
+    }
+
+    function onError(err) {
+      cleanup();
+      reject(err);
+    }
+
+    function onClose() {
+      cleanup();
+      reject(new Error('scrcpy socket closed before reading header'));
+    }
+
+    function onData(chunk) {
+      chunks.push(chunk);
+      total += chunk.length;
+      if (total >= length) {
+        cleanup();
+        const combined = Buffer.concat(chunks);
+        const exact = combined.subarray(0, length);
+        const rest = combined.subarray(length);
+        if (rest.length > 0) {
+          socket.unshift(rest);
+        }
+        resolve(exact);
+      }
+    }
+
+    socket.on('data', onData);
+    socket.once('error', onError);
+    socket.once('close', onClose);
+  });
+}
+
+export class ScrcpySession extends EventEmitter {
+  constructor(serial, options = {}) {
+    super();
+    this.serial = serial;
+    this.maxSize = options.maxSize || 1400;
+    this.maxFps = options.maxFps || 30;
+    this.bitRate = options.bitRate || 4_000_000;
+
+    this.scid = randomBytes(4).toString('hex');
+    this.localPort = null;
+    this.proc = null;
+    this.videoSocket = null;
+    this.controlSocket = null;
+    this.closed = false;
+
+    this.width = 0;
+    this.height = 0;
+    this.lastConfigFrame = null;
+    this.clients = new Set();
+    this._videoBuf = Buffer.alloc(0);
+    this._serverLogs = [];
+  }
+
+  async start() {
+    const info = await checkScrcpyAvailable();
+    if (!info.available) {
+      throw new Error(info.error || 'scrcpy is not installed');
+    }
+
+    const adb = resolveAdbPath();
+    const sArgs = this.serial ? ['-s', this.serial] : [];
+
+    // 1. Push scrcpy-server jar to device
+    await execFileAsync(adb, [...sArgs, 'push', info.serverPath, '/data/local/tmp/scrcpy-server.jar'], 15000);
+
+    // 2. Set up ADB local forward
+    this.localPort = await getFreePort();
+    await execFileAsync(
+      adb,
+      [...sArgs, 'forward', `tcp:${this.localPort}`, `localabstract:scrcpy_${this.scid}`],
+      8000
+    );
+
+    // 3. Spawn scrcpy-server on device
+    const serverArgs = [
+      ...sArgs,
+      'shell',
+      'CLASSPATH=/data/local/tmp/scrcpy-server.jar',
+      'app_process',
+      '/',
+      'com.genymobile.scrcpy.Server',
+      info.version,
+      `scid=${this.scid}`,
+      'tunnel_forward=true',
+      'audio=false',
+      'control=true',
+      'video_codec=h264',
+      `max_size=${this.maxSize}`,
+      `max_fps=${this.maxFps}`,
+      `video_bit_rate=${this.bitRate}`,
+      'send_device_meta=false',
+      'send_frame_meta=true',
+      'send_codec_meta=true',
+      'send_dummy_byte=true',
+      'cleanup=true',
+    ];
+
+    this.proc = spawn(adb, serverArgs, { stdio: ['ignore', 'pipe', 'pipe'] });
+    this.proc.stdout.on('data', (d) => this._serverLogs.push(d.toString('utf8').trim()));
+    this.proc.stderr.on('data', (d) => this._serverLogs.push(d.toString('utf8').trim()));
+    this.proc.on('exit', (code) => {
+      if (!this.closed) {
+        const detail = this._serverLogs.slice(-3).join(' | ');
+        this.emit('error', new Error(`scrcpy-server exited (${code})${detail ? `: ${detail}` : ''}`));
+        this.stop();
+      }
+    });
+
+    // 4. Connect video socket and verify dummy byte (retries while server boots)
+    const deadline = Date.now() + 8000;
+    let connected = false;
+    let lastErr = null;
+
+    while (Date.now() < deadline && !this.closed) {
+      try {
+        const sock = await connectSocket(this.localPort, 1200);
+        // Wait for dummy byte (0x00) to confirm scrcpy-server accepted the socket
+        await readExact(sock, 1, 1500);
+        this.videoSocket = sock;
+        connected = true;
+        break;
+      } catch (err) {
+        lastErr = err;
+        await sleep(180);
+      }
+    }
+
+    if (!connected || !this.videoSocket) {
+      const detail = this._serverLogs.slice(-3).join(' | ');
+      await this.stop();
+      throw new Error(
+        `Failed to connect to scrcpy video stream: ${detail || lastErr?.message || 'timeout'}`
+      );
+    }
+
+    // 5. Connect control socket
+    try {
+      this.controlSocket = await connectSocket(this.localPort, 2000);
+      this.controlSocket.on('error', () => {
+        // Control socket errors shouldn't crash the process
+      });
+    } catch {
+      this.controlSocket = null;
+    }
+
+    // 6. Read 12-byte codec header: codec_id(4), width(4), height(4)
+    const codecMeta = await readExact(this.videoSocket, 12, 5000);
+    const codecId = codecMeta.subarray(0, 4).toString('ascii');
+    this.width = codecMeta.readUInt32BE(4);
+    this.height = codecMeta.readUInt32BE(8);
+
+    if (codecId !== 'h264') {
+      await this.stop();
+      throw new Error(`Unexpected video codec from scrcpy: ${codecId}`);
+    }
+
+    // 7. Stream video packets
+    this.videoSocket.on('data', (chunk) => this._onVideoData(chunk));
+    this.videoSocket.on('close', () => this.stop());
+    this.videoSocket.on('error', () => this.stop());
+  }
+
+  addClient(ws) {
+    this.clients.add(ws);
+    ws.sendJson({
+      type: 'meta',
+      width: this.width,
+      height: this.height,
+      codec: 'h264',
+      hasControl: Boolean(this.controlSocket && !this.controlSocket.destroyed),
+    });
+    if (this.lastConfigFrame) {
+      ws.sendBinary(this.lastConfigFrame);
+    }
+  }
+
+  removeClient(ws) {
+    this.clients.delete(ws);
+  }
+
+  _onVideoData(chunk) {
+    this._videoBuf = this._videoBuf.length ? Buffer.concat([this._videoBuf, chunk]) : chunk;
+
+    // Each packet: 8B pts_and_flags + 4B size + payload
+    while (this._videoBuf.length >= 12) {
+      const ptsAndFlags = this._videoBuf.readBigUInt64BE(0);
+      const packetSize = this._videoBuf.readUInt32BE(8);
+      if (packetSize > 16 * 1024 * 1024) {
+        this.stop();
+        return;
+      }
+      if (this._videoBuf.length < 12 + packetSize) return;
+
+      const payload = this._videoBuf.subarray(12, 12 + packetSize);
+      this._videoBuf = this._videoBuf.subarray(12 + packetSize);
+
+      const isConfig = (ptsAndFlags & (1n << 63n)) !== 0n;
+      const isKeyFrame = (ptsAndFlags & (1n << 62n)) !== 0n;
+      const flags = (isConfig ? 1 : 0) | (isKeyFrame ? 2 : 0);
+
+      // Packet format sent over WebSocket:
+      // [0] flags (bit0=config, bit1=keyframe)
+      // [1..4] width (u32be)
+      // [5..8] height (u32be)
+      // [9..] raw Annex-B H.264 bytes
+      const frame = Buffer.allocUnsafe(9 + payload.length);
+      frame[0] = flags;
+      frame.writeUInt32BE(this.width, 1);
+      frame.writeUInt32BE(this.height, 5);
+      payload.copy(frame, 9);
+
+      if (isConfig) {
+        this.lastConfigFrame = frame;
+      }
+
+      for (const ws of this.clients) {
+        // Drop non-keyframe/non-config delta frames if a client's socket is backed up
+        if (!isConfig && !isKeyFrame && ws.bufferedAmount > 512 * 1024) {
+          continue;
+        }
+        ws.sendBinary(frame);
+      }
+    }
+  }
+
+  injectTouch({ action, pointerId = 1, x, y, width, height }) {
+    if (!this.controlSocket || this.controlSocket.destroyed) return false;
+    const w = Math.max(1, Math.round(Number(width) || this.width));
+    const h = Math.max(1, Math.round(Number(height) || this.height));
+    const rx = Math.max(0, Math.min(w - 1, Math.round(Number(x))));
+    const ry = Math.max(0, Math.min(h - 1, Math.round(Number(y))));
+
+    // action: 0=DOWN, 1=UP, 2=MOVE
+    const act = Number(action) & 0xff;
+    const pressure = act === 1 ? 0 : 0xffff;
+    const actionButton = act === 2 ? 0 : 1; // AMOTION_EVENT_BUTTON_PRIMARY
+    const buttons = act === 1 ? 0 : 1;
+
+    const msg = Buffer.alloc(32);
+    msg.writeUInt8(2, 0); // SC_CONTROL_MSG_TYPE_INJECT_TOUCH_EVENT
+    msg.writeUInt8(act, 1);
+    msg.writeBigInt64BE(BigInt(pointerId), 2);
+    msg.writeInt32BE(rx, 10);
+    msg.writeInt32BE(ry, 14);
+    msg.writeUInt16BE(w, 18);
+    msg.writeUInt16BE(h, 20);
+    msg.writeUInt16BE(pressure, 22);
+    msg.writeInt32BE(actionButton, 24);
+    msg.writeInt32BE(buttons, 28);
+
+    this.controlSocket.write(msg);
+    return true;
+  }
+
+  async stop() {
+    if (this.closed) return;
+    this.closed = true;
+
+    for (const ws of this.clients) {
+      ws.close();
+    }
+    this.clients.clear();
+
+    try {
+      this.videoSocket?.destroy();
+    } catch {}
+    try {
+      this.controlSocket?.destroy();
+    } catch {}
+    try {
+      this.proc?.kill('SIGTERM');
+    } catch {}
+
+    if (this.localPort) {
+      const adb = resolveAdbPath();
+      const sArgs = this.serial ? ['-s', this.serial] : [];
+      execFile(adb, [...sArgs, 'forward', '--remove', `tcp:${this.localPort}`], () => {});
+    }
+
+    this.emit('close');
+  }
+}
+
+const activeSessions = new Map();
+
+export async function attachScrcpyClient(serial, ws) {
+  const key = serial || '__default__';
+  let entry = activeSessions.get(key);
+
+  if (!entry) {
+    const session = new ScrcpySession(serial);
+    const readyPromise = session.start().catch((err) => {
+      activeSessions.delete(key);
+      throw err;
+    });
+    entry = { session, readyPromise };
+    activeSessions.set(key, entry);
+
+    session.once('close', () => {
+      if (activeSessions.get(key) === entry) {
+        activeSessions.delete(key);
+      }
+    });
+  }
+
+  await entry.readyPromise;
+  entry.session.addClient(ws);
+
+  ws.on('message', (msg, isBinary) => {
+    if (isBinary) return;
+    try {
+      const data = JSON.parse(msg);
+      if (data.type === 'touch') {
+        entry.session.injectTouch(data);
+      }
+    } catch {
+      // ignore malformed client messages
+    }
+  });
+
+  ws.once('close', () => {
+    entry.session.removeClient(ws);
+    if (entry.session.clients.size === 0) {
+      // Give a short grace period for page refresh before tearing down
+      setTimeout(() => {
+        if (entry.session.clients.size === 0 && !entry.session.closed) {
+          entry.session.stop();
+        }
+      }, 1500);
+    }
+  });
+
+  return entry.session;
+}

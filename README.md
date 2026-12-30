@@ -11,9 +11,9 @@ Zero apps to install on your BOOX. Zero external `npm` dependencies.
 BOOX e-ink tablets run Android. Instead of installing heavy screen-sharing apps or dealing with blurry video compression, **BOOX Web Remote** runs a lightweight local Node.js server on your Mac that streams crisp, lossless PNG frames straight from Android's framebuffer and forwards your mouse clicks, drags, scroll wheel, and keyboard shortcuts back to the tablet.
 
 ### Key Features
-- **Crisp, lossless E-ink mirroring** — Captures lossless PNGs directly from `screencap` (text and handwritten notes stay razor-sharp).
-- **Auto-rotation aware** — Reads exact dimensions from each PNG's IHDR header, so rotating between portrait and landscape never breaks touch coordinates.
-- **E-ink battery-friendly refresh** — **Adaptive mode** polls slowly (~1.2s) when a page is static, skips unchanged frames via `ETag` / `304 Not Modified`, and bursts rapidly right after you click, swipe, or turn a page. Also includes **Fast** and **Manual** modes.
+- **Live H.264 Video Streaming (`scrcpy-server` + WebCodecs)** — Hardware-encoded 30 FPS H.264 over WebSocket with GPU decoding on `<canvas>` and **< 20ms live touch/drag control** (no flicker, near-zero bandwidth when reading a static page).
+- **Crisp Lossless PNG Fallback (`screencap`)** — Zero-flicker offscreen pre-decoded PNG mode with `ETag` / `304 Not Modified` deduplication and **Adaptive / Fast / Manual** polling.
+- **Auto-rotation aware** — Automatically adapts canvas & touch coordinates when rotating between portrait and landscape.
 - **Full mouse & keyboard control**:
   - **Click** to tap
   - **Click & drag** to swipe (turn pages, scroll, pull down shade)
@@ -45,10 +45,11 @@ BOOX Tablet (Android OS)
    ```bash
    brew install android-platform-tools
    ```
-   Verify installation:
+3. **`scrcpy` (recommended for smooth 30 FPS Live Video + instant touch)**:
    ```bash
-   adb version
+   brew install scrcpy
    ```
+   *(Optional — if `scrcpy` is not installed, the app automatically falls back to Crisp PNG mode.)*
 
 ---
 
