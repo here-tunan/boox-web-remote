@@ -53,6 +53,8 @@ const state = {
   decoder: null,
   h264Config: null,
   hasKeyFrame: false,
+  decodedFrames: 0,
+  flushTimer: null,
   frameCount: 0,
   fpsWindowStart: 0,
   timestampUs: 0,
@@ -104,12 +106,15 @@ function extractAvcCodecString(annexB) {
       if (nalType === 7 && nalStart + 3 < annexB.length) {
         const p = annexB[nalStart + 1].toString(16).padStart(2, '0').toUpperCase();
         const c = annexB[nalStart + 2].toString(16).padStart(2, '0').toUpperCase();
-        const l = annexB[nalStart + 3].toString(16).padStart(2, '0').toUpperCase();
+        // Some Android encoders report level 1.0 (0x0A) in SPS for high-res screens;
+        // clamp to at least Level 5.1 (0x33) so WebCodecs/VideoToolbox accepts 1052x1400+
+        const levelByte = Math.max(annexB[nalStart + 3], 0x33);
+        const l = levelByte.toString(16).padStart(2, '0').toUpperCase();
         return `avc1.${p}${c}${l}`;
       }
     }
   }
-  return 'avc1.42E01E';
+  return 'avc1.640033';
 }
 
 function concatBytes(a, b) {
@@ -120,6 +125,8 @@ function concatBytes(a, b) {
 }
 
 function closeDecoder() {
+  clearTimeout(state.flushTimer);
+  state.flushTimer = null;
   if (state.decoder) {
     try {
       if (state.decoder.state !== 'closed') {
@@ -130,13 +137,21 @@ function closeDecoder() {
   }
   state.h264Config = null;
   state.hasKeyFrame = false;
+  state.decodedFrames = 0;
   state.timestampUs = 0;
 }
 
-function ensureDecoder(codecString) {
+function ensureDecoder(codecString, preferSoftware = false) {
+  const savedConfig = state.h264Config;
   closeDecoder();
+  state.h264Config = savedConfig;
+
   state.decoder = new VideoDecoder({
     output: (frame) => {
+      clearTimeout(state.flushTimer);
+      state.flushTimer = null;
+      state.decodedFrames++;
+
       const w = frame.displayWidth || frame.codedWidth;
       const h = frame.displayHeight || frame.codedHeight;
       if (w && h) {
@@ -163,19 +178,25 @@ function ensureDecoder(codecString) {
         latencyInfo.textContent = `Live Video: ${fps} FPS · H.264`;
         state.frameCount = 0;
         state.fpsWindowStart = now;
-      } else if (latencyInfo.textContent.startsWith('Connecting')) {
+      } else if (state.decodedFrames === 1 || latencyInfo.textContent.includes('waiting')) {
         latencyInfo.textContent = 'Live Video: Active · H.264';
       }
     },
     error: (err) => {
       console.error('WebCodecs decoder error:', err);
-      latencyInfo.textContent = `Decoder error: ${err.message}`;
+      if (!preferSoftware) {
+        latencyInfo.textContent = 'Retrying with software H.264 decoder…';
+        ensureDecoder(codecString, true);
+      } else {
+        latencyInfo.textContent = `Decoder error: ${err.message}`;
+      }
     },
   });
 
   state.decoder.configure({
     codec: codecString,
     optimizeForLatency: true,
+    hardwareAcceleration: preferSoftware ? 'prefer-software' : 'no-preference',
   });
 }
 
@@ -269,8 +290,19 @@ function startScrcpyStream() {
         data: chunkData,
       });
       state.decoder.decode(chunk);
+
+      // Static e-ink screens may send only 1 keyframe; flush if decoder holds it in DPB
+      if (state.decodedFrames === 0 && !state.flushTimer) {
+        state.flushTimer = setTimeout(() => {
+          state.flushTimer = null;
+          if (state.decodedFrames === 0 && state.decoder && state.decoder.state === 'configured') {
+            state.decoder.flush().catch(() => {});
+          }
+        }, 120);
+      }
     } catch (err) {
       console.error('Decode chunk failed:', err);
+      latencyInfo.textContent = `Decode failed: ${err.message}`;
     }
   };
 
